@@ -10,19 +10,58 @@ const XLSX = require('xlsx');
  * Uses regex patterns to match various column name formats
  */
 const COLUMN_PATTERNS = {
-    batchId: /batch.*id|batchid|proj.*id|proj.*batch|batch.*no/i,
-    teamName: /team|batch(?!.*(id|no))|group|squad/i,
-    students: /student.*name|name.*of.*the.*student/i,
-    rollNumbers: /roll.*no.*\(s\)|roll.*number|roll.*no|roll\s*no|htno/i,
+    batchId: /batch.*id|batchid|proj.*id|proj.*batch|batch.*no|team.*no|team.*id|batch\s*#|team\s*#/i,
+    teamName: /team.*name|team|batch(?!.*(id|no))|group|squad/i,
+    students: /student.*name|name.*of.*the.*student|name.*of.*student|student\(s\)|\bstudents?\b/i,
+    rollNumbers: /roll.*no.*\(s\)|roll.*number|roll.*no|roll\s*no|htno|hall\s*ticket/i,
     guideName: /name.*of.*the.*guide|internal.*guide|guide.*name|name.*of.*guide|mentor|supervisor|faculty|advisor|(?!.*email)\bguide\b/i,
     guideEmail: /guide.*email|guide.*mail|email.*guide|mail.*id.*guide|mail.*id/i,
-    projectTitle: /project.*title|title/i,
-    researchArea: /domain|research.*thrust|thrust.*area|research.*area|\barea\b/i,
-    coe: /\bcoe\b|\brc\b|center.*excellence|center.*of.*excellence/i,
+    projectTitle: /project.*title|\btitle\b/i,
+    domain: /\bdomain\b/i,
+    researchArea: /research.*area|\barea\b/i,
+    thrustArea: /thrust.*area|thrust/i,
+    outcome: /outcome|status.*outcome|patent|publication|patented|published/i,
+    coe: /\bcoe\b|\brc\b|center.*excellence|centre.*excellence|coe\s*\/\s*rc/i,
     year: /year|class.*year/i,
     branch: /branch|department|dept/i,
-    section: /section|sec/i
+    section: /section|sec\b/i
 };
+
+/**
+ * Find the most likely header row index in a 2D sheet array
+ */
+function findHeaderRow(jsonData) {
+    let bestRowIdx = -1;
+    let bestScore = -1;
+
+    // Scan up to first 25 rows for the header row
+    const scanLimit = Math.min(25, jsonData.length);
+    for (let r = 0; r < scanLimit; r++) {
+        const row = jsonData[r];
+        if (!row || !Array.isArray(row)) continue;
+        const normalized = row.map(c => normalizeText(c));
+
+        let matchCount = 0;
+        let hasCore = 0;
+        for (const [key, pat] of Object.entries(COLUMN_PATTERNS)) {
+            if (normalized.some(c => c && pat.test(c))) {
+                matchCount++;
+                if (['projectTitle', 'students', 'rollNumbers', 'guideName', 'batchId'].includes(key)) {
+                    hasCore++;
+                }
+            }
+        }
+
+        // Must match at least 2 core columns (e.g. project title + students)
+        if (hasCore >= 2 && matchCount > bestScore) {
+            bestScore = matchCount;
+            bestRowIdx = r;
+        }
+    }
+
+    return { bestRowIdx, bestScore };
+}
+
 
 /**
  * Normalize text field
@@ -68,48 +107,72 @@ function findAllColumnIndices(headers, pattern) {
 }
 
 /**
- * Extract COE name from cell value or header text
- * Example: "GNITS, COE-Deep Learning in Eye Disease Prognosis" => "Deep Learning in Eye Disease Prognosis"
- * Example: "Within GNITS, CoE-Advanced Research in AI" => "Advanced Research in AI"
+ * Extract COE/RC name from cell value or header text
+ * Preserves the exact full value from the Excel field without truncation.
  */
+function normalizeCOEOrRCName(value) {
+    if (value === undefined || value === null) return 'N/A';
+
+    let str = String(value).trim().replace(/\s+/g, ' ');
+    return str || 'N/A';
+}
+
 function extractCOENameFromText(text) {
     if (!text) return 'N/A';
 
-    const str = String(text).trim();
-
-    // Look for keywords followed by separators
-    const keywordMatch = str.match(/(?:coe|rc|research\s+centre)[-\s:,]*(.+)$/i);
-
-    if (keywordMatch && keywordMatch[1]) {
-        return keywordMatch[1].trim();
-    }
-
-    // fallback: strip "GNITS, " prefix if present
-    const cleaned = str.replace(/^gnits\s*,\s*/i, '');
-
-    return cleaned || 'N/A';
+    let str = String(text).trim().replace(/\s+/g, ' ');
+    return str || 'N/A';
 }
 
 /**
  * Parse Excel file and extract data
  */
-function parseExcelFile(fileBuffer) {
+function parseExcelFile(fileBuffer, identityFilters = {}) {
     try {
         const workbook = XLSX.read(fileBuffer, { type: 'buffer' });
-        const sheetName = workbook.SheetNames[0];
-        const worksheet = workbook.Sheets[sheetName];
 
+        if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
+            throw new Error('Excel file contains no sheets');
+        }
+
+        // Find the sheet that best matches our template columns
+        let selectedSheetName = workbook.SheetNames[0];
+        let selectedHeaderRowIndex = 0;
+        let highestScore = -1;
+
+        for (const sheetName of workbook.SheetNames) {
+            const ws = workbook.Sheets[sheetName];
+            if (!ws) continue;
+
+            const data = XLSX.utils.sheet_to_json(ws, {
+                header: 1,
+                defval: '',
+                blankrows: false
+            });
+
+            if (!data || data.length < 2) continue;
+
+            const { bestRowIdx, bestScore } = findHeaderRow(data);
+            if (bestScore > highestScore) {
+                highestScore = bestScore;
+                selectedSheetName = sheetName;
+                selectedHeaderRowIndex = bestRowIdx >= 0 ? bestRowIdx : 0;
+            }
+        }
+
+        const worksheet = workbook.Sheets[selectedSheetName];
         const jsonData = XLSX.utils.sheet_to_json(worksheet, {
             header: 1,
             defval: '',
             blankrows: false
         });
 
-        if (jsonData.length < 2) {
+        if (jsonData.length <= selectedHeaderRowIndex) {
             throw new Error('Excel file must have at least a header row and one data row');
         }
 
-        const headers = jsonData[0].map(h => normalizeText(h));
+        const headers = jsonData[selectedHeaderRowIndex].map(h => normalizeText(h));
+        console.log(`[Parser] Selected sheet: "${selectedSheetName}" (Header row: ${selectedHeaderRowIndex + 1}, Matched template columns: ${highestScore})`);
 
         // Find column indices
         const batchIdIndex = findColumnIndex(headers, COLUMN_PATTERNS.batchId);
@@ -117,11 +180,32 @@ function parseExcelFile(fileBuffer) {
         const guideNameIndex = findColumnIndex(headers, COLUMN_PATTERNS.guideName);
         const guideEmailIndex = findColumnIndex(headers, COLUMN_PATTERNS.guideEmail);
         const projectTitleIndex = findColumnIndex(headers, COLUMN_PATTERNS.projectTitle);
-        const researchAreaIndex = findColumnIndex(headers, COLUMN_PATTERNS.researchArea);
+        const domainIndex = headers.findIndex(header => {
+            const value = normalizeText(header);
+            return value && /\bdomain\b/i.test(value);
+        });
+        const researchAreaIndex = headers.findIndex(header => {
+            const value = normalizeText(header);
+            return value && !/domain|thrust/i.test(value) && /research.*area|\barea\b/i.test(value);
+        });
+        const thrustAreaIndex = headers.findIndex(header => {
+            const value = normalizeText(header);
+            return value && /thrust.*area|thrust/i.test(value);
+        });
+        const outcomeIndex = findColumnIndex(headers, COLUMN_PATTERNS.outcome);
         const coeIndex = findColumnIndex(headers, COLUMN_PATTERNS.coe);
         const yearIndex = findColumnIndex(headers, COLUMN_PATTERNS.year);
         const branchIndex = findColumnIndex(headers, COLUMN_PATTERNS.branch);
         const sectionIndex = findColumnIndex(headers, COLUMN_PATTERNS.section);
+
+        // Branch and section now come only from the Excel (no form fallback), so a file
+        // without these columns would silently land every team in CSE / Section A.
+        const missingColumns = [];
+        if (branchIndex < 0 && !identityFilters.branch) missingColumns.push('Branch');
+        if (sectionIndex < 0 && !identityFilters.section) missingColumns.push('Section');
+        if (missingColumns.length > 0) {
+            throw new Error(`Missing required column(s): ${missingColumns.join(', ')}. Please use the Download Template format.`);
+        }
 
         // Find all student name and roll number columns
         const studentNameIndices = findAllColumnIndices(headers, COLUMN_PATTERNS.students);
@@ -134,7 +218,10 @@ function parseExcelFile(fileBuffer) {
             guideName: guideNameIndex >= 0 ? `Matched '${headers[guideNameIndex]}'` : 'NOT FOUND',
             guideEmail: guideEmailIndex >= 0 ? `Matched '${headers[guideEmailIndex]}'` : 'NOT FOUND',
             projectTitle: projectTitleIndex >= 0 ? `Matched '${headers[projectTitleIndex]}'` : 'NOT FOUND',
+            domain: domainIndex >= 0 ? `Matched '${headers[domainIndex]}'` : 'NOT FOUND',
             researchArea: researchAreaIndex >= 0 ? `Matched '${headers[researchAreaIndex]}'` : 'NOT FOUND',
+            thrustArea: thrustAreaIndex >= 0 ? `Matched '${headers[thrustAreaIndex]}'` : 'NOT FOUND',
+            outcome: outcomeIndex >= 0 ? `Matched '${headers[outcomeIndex]}'` : 'NOT FOUND',
             coe: coeIndex >= 0 ? `Matched '${headers[coeIndex]}'` : 'NOT FOUND',
             students: studentNameIndices.map(idx => headers[idx]),
             rollNumbers: rollNumberIndices.map(idx => headers[idx])
@@ -147,13 +234,14 @@ function parseExcelFile(fileBuffer) {
         let lastGuideName = '';
         let lastGuideEmail = '';
         let lastProjectTitle = '';
+        let lastDomain = 'N/A';
         let lastResearchArea = 'N/A';
         let lastCoe = 'N/A';
         let lastYear = '4th';
         let lastBranch = 'CSE';
         let lastSection = 'A';
 
-        for (let i = 1; i < jsonData.length; i++) {
+        for (let i = selectedHeaderRowIndex + 1; i < jsonData.length; i++) {
             const row = jsonData[i];
 
             // Skip empty rows
@@ -189,27 +277,32 @@ function parseExcelFile(fileBuffer) {
                 teamName = lastTeamName;
             }
 
-            // Use BatchID as primary key, fallback to teamName
-            const groupKey = batchId || teamName;
-            if (!groupKey) continue;
-
-            lastBatchId = batchId;
-            lastTeamName = teamName;
-
             // Extract other fields
             let guideName = guideNameIndex >= 0 ? normalizeText(row[guideNameIndex]) : '';
             let guideEmail = guideEmailIndex >= 0 ? normalizeText(row[guideEmailIndex]) : '';
             let projectTitle = projectTitleIndex >= 0 ? normalizeText(row[projectTitleIndex]) : '';
+            let domain = domainIndex >= 0 ? normalizeText(row[domainIndex]) : '';
             let researchArea = researchAreaIndex >= 0 ? normalizeText(row[researchAreaIndex]) : '';
+            let thrustArea = thrustAreaIndex >= 0 ? normalizeText(row[thrustAreaIndex]) : '';
+            let outcome = outcomeIndex >= 0 ? normalizeText(row[outcomeIndex]) : '';
             // Extract COE from cell value and parse it
             let coeRaw = coeIndex >= 0 ? normalizeText(row[coeIndex]) : '';
             let coe = coeRaw ? extractCOENameFromText(coeRaw) : 'N/A';
             let yearRaw = yearIndex >= 0 ? normalizeText(row[yearIndex]) : '';
-            let year = yearRaw ? normalizeYear(yearRaw) : '';
+            let year = identityFilters.year || (yearRaw ? normalizeYear(yearRaw) : '');
             let branchRaw = branchIndex >= 0 ? normalizeText(row[branchIndex]) : '';
-            let branch = branchRaw ? branchRaw.toUpperCase() : '';
+            let branch = identityFilters.branch || (branchRaw ? branchRaw.toUpperCase() : '');
             let sectionRaw = sectionIndex >= 0 ? normalizeText(row[sectionIndex]) : '';
-            let section = sectionRaw ? sectionRaw.toUpperCase() : '';
+            let section = identityFilters.section || (sectionRaw ? sectionRaw.toUpperCase() : '');
+
+            if (!year && lastYear) year = lastYear;
+            if (!branch && lastBranch) branch = lastBranch;
+            if (!section && lastSection) section = lastSection;
+
+            // A short batch ID can be reused by different academic groups.
+            const batchIdentifier = batchId || teamName;
+            if (!batchIdentifier) continue;
+            const groupKey = `${batchIdentifier}|${year || '4th'}|${branch || 'CSE'}|${section || 'A'}`;
 
             // Check if this is a new batch or continuation of the same batch
             const isNewBatch = !batchGroups[groupKey];
@@ -219,16 +312,18 @@ function parseExcelFile(fileBuffer) {
             if (!guideName && !isNewBatch && lastGuideName) guideName = lastGuideName;
             if (!guideEmail && !isNewBatch && lastGuideEmail) guideEmail = lastGuideEmail;
             if (!projectTitle && !isNewBatch && lastProjectTitle) projectTitle = lastProjectTitle;
+            if (!domain && !isNewBatch && lastDomain !== 'N/A') domain = lastDomain;
             if (!researchArea && !isNewBatch && lastResearchArea !== 'N/A') researchArea = lastResearchArea;
             if (!coeRaw && !isNewBatch && lastCoe !== 'N/A') coe = lastCoe;
-            if (!year && lastYear) year = lastYear;
-            if (!branch && lastBranch) branch = lastBranch;
-            if (!section && lastSection) section = lastSection;
+
+            lastBatchId = batchId;
+            lastTeamName = teamName;
 
             // Update last values for fill-down (but only after we've used them)
             if (guideName) lastGuideName = guideName;
             if (guideEmail) lastGuideEmail = guideEmail;
             if (projectTitle) lastProjectTitle = projectTitle;
+            if (domain) lastDomain = domain;
             if (researchArea) lastResearchArea = researchArea;
             if (coe && coe !== 'N/A') lastCoe = coe;
             if (year) lastYear = year;
@@ -243,7 +338,10 @@ function parseExcelFile(fileBuffer) {
                     guideName: guideName || 'N/A',
                     guideEmail: guideEmail || 'N/A',
                     projectTitle: projectTitle || 'N/A',
+                    domain: domain || 'N/A',
                     researchArea: researchArea || 'N/A',
+                    thrustArea: thrustArea || researchArea || 'N/A',
+                    outcome: outcome || 'None',
                     coe: coe || 'N/A',
                     year: year || '4th',
                     branch: branch || 'CSE',
@@ -268,7 +366,9 @@ function parseExcelFile(fileBuffer) {
             if (batchGroups[groupKey].guideName === 'N/A' && guideName) batchGroups[groupKey].guideName = guideName;
             if (batchGroups[groupKey].guideEmail === 'N/A' && guideEmail) batchGroups[groupKey].guideEmail = guideEmail;
             if (batchGroups[groupKey].projectTitle === 'N/A' && projectTitle) batchGroups[groupKey].projectTitle = projectTitle;
+            if (batchGroups[groupKey].domain === 'N/A' && domain && domain !== 'N/A') batchGroups[groupKey].domain = domain;
             if (batchGroups[groupKey].researchArea === 'N/A' && researchArea && researchArea !== 'N/A') batchGroups[groupKey].researchArea = researchArea;
+            if (batchGroups[groupKey].thrustArea === 'N/A' && thrustArea && thrustArea !== 'N/A') batchGroups[groupKey].thrustArea = thrustArea;
             if (batchGroups[groupKey].coe === 'N/A' && coe && coe !== 'N/A') batchGroups[groupKey].coe = coe;
         }
 
@@ -283,7 +383,9 @@ function parseExcelFile(fileBuffer) {
                 guideName: group.guideName || 'N/A',
                 guideEmail: group.guideEmail || 'N/A',
                 projectTitle: group.projectTitle || 'N/A',
+                domain: group.domain || 'N/A',
                 researchArea: group.researchArea || 'N/A',
+                thrustArea: group.thrustArea || group.researchArea || 'N/A',
                 coe: group.coe || 'N/A',
                 year: group.year,
                 branch: group.branch,
@@ -310,7 +412,14 @@ function mergeRecords(...recordsArray) {
     recordsArray.forEach(records => {
         records.forEach(record => {
             // Create unique key
-            const key = `${record.teamName.toLowerCase()}|${record.projectTitle.toLowerCase()}`;
+            const key = [
+                record.teamName,
+                record.projectTitle,
+                record.year,
+                record.branch,
+                record.section,
+                record.projectType
+            ].map(value => String(value || '').trim().toLowerCase()).join('|');
 
             if (!seen.has(key)) {
                 seen.add(key);

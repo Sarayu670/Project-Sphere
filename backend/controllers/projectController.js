@@ -8,6 +8,32 @@ const ProblemStatement = require('../models/ProblemStatement');
 const { parseExcelFile, mergeRecords, validateRecord } = require('../utils/excelParser');
 const bcrypt = require('bcryptjs');
 
+/**
+ * Prefix a team name with the joining year: "S193" -> "2023-S193".
+ * Any existing year prefix is replaced, so re-imports never produce "2023-2023-S193".
+ */
+const withJoiningYear = (teamName, joiningYear) => {
+    const name = String(teamName || '').trim().replace(/^(19|20)\d{2}-/, '');
+    return `${joiningYear}-${name}`;
+};
+
+/**
+ * Guess the joining year from roll numbers (JNTU format: "23251A05M43" -> 2023).
+ * Returns the most common year among valid roll numbers, or null if none parse.
+ */
+const inferJoiningYearFromRolls = (rollNumbers = []) => {
+    const counts = {};
+    rollNumbers.forEach(roll => {
+        const match = /^(\d{2})/.exec(String(roll || '').trim());
+        if (match && !String(roll).startsWith('TEMP_')) {
+            const year = 2000 + Number(match[1]);
+            counts[year] = (counts[year] || 0) + 1;
+        }
+    });
+    const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+    return entries.length ? Number(entries[0][0]) : null;
+};
+
 
 /**
  * @desc    Import projects from Excel files
@@ -22,6 +48,40 @@ exports.importExcelFiles = async (req, res) => {
                 success: false,
                 message: 'Please upload at least one Excel file'
             });
+        }
+
+        const projectTypes = Batch.schema.path('projectType').enumValues.filter(Boolean);
+        if (!projectTypes.includes(req.body.projectType)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Please select a valid project type'
+            });
+        }
+
+        const joiningYear = Number(req.body.joiningYear);
+        const maxJoiningYear = new Date().getFullYear() + 1;
+        if (!Number.isInteger(joiningYear) || joiningYear < 2000 || joiningYear > maxJoiningYear) {
+            return res.status(400).json({
+                success: false,
+                message: 'Please select a valid joining year'
+            });
+        }
+
+        const filterOptions = {
+            year: Batch.schema.path('year').enumValues,
+            branch: Batch.schema.path('branch').enumValues,
+            section: Batch.schema.path('section').enumValues
+        };
+        const filters = {};
+        for (const field of Object.keys(filterOptions)) {
+            const value = req.body[field] || 'all';
+            if (value !== 'all' && !filterOptions[field].includes(value)) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Invalid ${field} filter`
+                });
+            }
+            filters[field] = value === 'all' ? null : value;
         }
 
         const results = {
@@ -39,8 +99,15 @@ exports.importExcelFiles = async (req, res) => {
 
             try {
                 console.log(`Processing file ${i + 1}: ${file.originalname}`);
-                const records = parseExcelFile(file.buffer);
-                allRecords.push(records);
+                const records = parseExcelFile(file.buffer, {
+                    year: filters.year,
+                    branch: filters.branch,
+                    section: filters.section
+                });
+                allRecords.push(records.map(record => ({
+                    ...record,
+                    projectType: req.body.projectType
+                })));
                 console.log(`Extracted ${records.length} records from ${file.originalname}`);
             } catch (error) {
                 results.errors.push({
@@ -51,8 +118,22 @@ exports.importExcelFiles = async (req, res) => {
         }
 
         // Merge records from all files and remove duplicates
-        const mergedRecords = mergeRecords(...allRecords);
+        const mergedRecords = mergeRecords(...allRecords).filter(record =>
+            Object.entries(filters).every(([field, value]) =>
+                !value || String(record[field]).toLowerCase() === value.toLowerCase()
+            )
+        );
         console.log(`Total unique records after merging: ${mergedRecords.length}`);
+
+        if (mergedRecords.length === 0) {
+            const parseErrors = results.errors.map(({ file, error }) => `${file}: ${error}`).join('; ');
+            return res.status(400).json({
+                success: false,
+                message: parseErrors
+                    ? `No valid batches were available to import. ${parseErrors}`
+                    : 'No batches matched the selected year, branch, and section filters'
+            });
+        }
 
         // Process each record
         for (const record of mergedRecords) {
@@ -70,6 +151,20 @@ exports.importExcelFiles = async (req, res) => {
                     continue;
                 }
 
+                // Team name shown everywhere: "<joiningYear>-<team>". record.teamName stays raw
+                // so student default passwords / placeholder roll numbers don't change.
+                const displayTeamName = withJoiningYear(record.teamName, joiningYear);
+
+                // Sanity check (warning only): roll numbers usually start with the intake year
+                const rollYear = inferJoiningYearFromRolls(record.rollNumbers);
+                if (rollYear && rollYear !== joiningYear) {
+                    results.warnings.push({
+                        teamName: displayTeamName,
+                        projectTitle: record.projectTitle,
+                        errors: [`Roll numbers suggest joining year ${rollYear}, but ${joiningYear} was selected. Imported anyway.`]
+                    });
+                }
+
                 // Sync with Batch and Students
                 // 1. Find or create Guide (with error handling for duplicates)
                 let guide = null;
@@ -80,30 +175,36 @@ exports.importExcelFiles = async (req, res) => {
                         : `${record.guideName.toLowerCase().replace(/[^a-z0-9]/g, '')}${Date.now()}@guide.gnits.ac.in`;
 
                     try {
-                        // Hash password ONCE manually - we use updateOne/findOneAndUpdate to bypass pre-save hook
-                        const hashedGuidePassword = await bcrypt.hash('gnits@123', 10);
                         const escapedName = record.guideName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                        
-                        guide = await Guide.findOneAndUpdate(
-                            { 
-                                $or: [
-                                    { email: guideEmail },
-                                    { name: { $regex: `^${escapedName}$`, $options: 'i' } }
-                                ]
-                            },
-                            {
-                                $set: {
-                                    name: record.guideName,
-                                    email: guideEmail,
-                                    password: hashedGuidePassword,
-                                    role: 'guide'
-                                }
-                            },
-                            { upsert: true, new: true, setDefaultsOnInsert: true }
-                        );
+                        guide = await Guide.findOne({
+                            $or: [
+                                { email: guideEmail },
+                                { name: { $regex: `^${escapedName}$`, $options: 'i' } }
+                            ]
+                        });
+
+                        if (guide) {
+                            guide.name = record.guideName;
+                            if (record.guideEmail && record.guideEmail !== 'N/A') {
+                                guide.email = guideEmail;
+                            }
+                            await guide.save();
+                        } else {
+                            guide = await Guide.create({
+                                name: record.guideName,
+                                email: guideEmail,
+                                password: 'gnits@123',
+                                role: 'guide'
+                            });
+                        }
                         console.log(`[Import] Guide synced: ${guide.name} (${guide.email})`);
                     } catch (error) {
-                        console.error(`[Import] Error syncing guide ${record.guideName}: ${error.message}`);
+                        if (error.code === 11000) {
+                            guide = await Guide.findOne({ email: guideEmail }) || await Guide.findOne({ name: record.guideName });
+                            console.log(`[Import] Guide found after duplicate key: ${guide?.name}`);
+                        } else {
+                            console.error(`[Import] Error syncing guide ${record.guideName}: ${error.message}`);
+                        }
                     }
                 }
 
@@ -190,14 +291,25 @@ exports.importExcelFiles = async (req, res) => {
                     }
                 }
 
-                // 5. Find or create Batch using BatchID as primary identifier
+                // 5. Find or create Batch. Identity = joiningYear + year/branch/section/type + team code,
+                //    so a new intake reusing a code (e.g. S193) never overwrites an older batch.
                 const batchIdentifier = record.batchId && record.batchId !== 'N/A' ? record.batchId : record.teamName;
-                let batch = await Batch.findOne({
+                const identityCodes = [...new Set([batchIdentifier, record.teamName, displayTeamName])];
+                const identityFilter = {
+                    year: record.year,
+                    branch: record.branch,
+                    section: record.section,
+                    projectType: record.projectType,
                     $or: [
-                        { batchId: batchIdentifier },
-                        { teamName: batchIdentifier }
+                        { batchId: { $in: identityCodes } },
+                        { teamName: { $in: identityCodes } }
                     ]
-                });
+                };
+                let batch = await Batch.findOne({ ...identityFilter, joiningYear });
+                if (!batch) {
+                    // Legacy batch imported before joining years existed: upgrade it in place
+                    batch = await Batch.findOne({ ...identityFilter, joiningYear: null });
+                }
 
                 // CRITICAL: If batch exists, unlink old members to prevent cumulative growth
                 if (batch) {
@@ -213,31 +325,46 @@ exports.importExcelFiles = async (req, res) => {
                         batch.status = 'In Progress';
                     }
                     if (problem) batch.problemId = problem._id;
-                    if (coe) batch.coeId = coe._id;
+                    if (coe) {
+                        batch.coeId = coe._id;
+                        batch.coe = { name: record.coe, coeId: coe._id };
+                    } else if (record.coe && record.coe !== 'N/A') {
+                        batch.coe = { name: record.coe, coeId: null };
+                    }
                     if (studentIds.length > 0) batch.leaderStudentId = studentIds[0];
                     if (record.year) batch.year = record.year;
                     if (record.branch) batch.branch = record.branch;
                     if (record.section) batch.section = record.section;
+                    batch.projectType = record.projectType;
+                    batch.joiningYear = joiningYear;
+                    batch.teamName = displayTeamName;
+                    if (record.domain && record.domain !== 'N/A') batch.domain = record.domain;
                     if (record.researchArea && record.researchArea !== 'N/A') {
                         batch.researchArea = record.researchArea;
-                        batch.domain = record.researchArea;
                     }
+                    if (record.thrustArea && record.thrustArea !== 'N/A') batch.thrustArea = record.thrustArea;
+                    if (record.outcome && record.outcome !== 'N/A') batch.outcome = record.outcome;
                     await batch.save();
                 } else {
                     batch = await Batch.create({
                         batchId: record.batchId && record.batchId !== 'N/A' ? record.batchId : undefined,
-                        teamName: record.teamName || batchIdentifier,
+                        teamName: displayTeamName,
+                        joiningYear,
                         leaderStudentId: studentIds[0] || null,
                         guideId: guide ? guide._id : null,
                         allotmentStatus: guide ? 'allotted' : 'none',
                         status: guide ? 'In Progress' : 'Not Started',
                         problemId: problem ? problem._id : null,
                         coeId: coe ? coe._id : null,
+                        coe: record.coe && record.coe !== 'N/A' ? { name: record.coe, coeId: coe ? coe._id : null } : undefined,
                         year: record.year || '4th',
                         branch: record.branch || 'CSE',
                         section: record.section || 'A',
+                        projectType: record.projectType,
+                        domain: record.domain && record.domain !== 'N/A' ? record.domain : undefined,
                         researchArea: record.researchArea && record.researchArea !== 'N/A' ? record.researchArea : undefined,
-                        domain: record.researchArea && record.researchArea !== 'N/A' ? record.researchArea : undefined
+                        thrustArea: record.thrustArea && record.thrustArea !== 'N/A' ? record.thrustArea : (record.researchArea || undefined),
+                        outcome: record.outcome && record.outcome !== 'N/A' ? record.outcome : 'None'
                     });
                 }
 
@@ -264,34 +391,41 @@ exports.importExcelFiles = async (req, res) => {
 
                 // Create or Update project (Deduplicate by batchId or teamName)
                 const projectIdentifier = record.batchId && record.batchId !== 'N/A' ? record.batchId : record.teamName;
-                let project = await Project.findOne({
-                    $or: [
-                        { batchId: projectIdentifier },
-                        { teamName: projectIdentifier }
-                    ]
-                });
+                let project = await Project.findOne({ teamName: displayTeamName });
+                if (!project) {
+                    // Legacy project saved before joining years (raw, unprefixed team name)
+                    project = await Project.findOne({
+                        teamName: { $in: [...new Set([record.teamName, projectIdentifier])] }
+                    });
+                }
 
                 if (project) {
                     // Update existing project
                     if (record.batchId && record.batchId !== 'N/A') project.batchId = record.batchId;
-                    project.teamName = record.teamName || projectIdentifier;
+                    project.teamName = displayTeamName;
                     project.students = record.students;
                     project.rollNumbers = record.rollNumbers || [];
                     project.guideName = record.guideName;
                     project.projectTitle = record.projectTitle !== 'N/A' ? record.projectTitle : project.projectTitle;
+                    project.domain = record.domain || 'N/A';
                     project.researchArea = record.researchArea || 'N/A';
+                    project.thrustArea = record.thrustArea || record.researchArea || 'N/A';
+                    project.outcome = record.outcome || 'None';
                     project.coe = record.coe;
                     await project.save();
                 } else {
                     // Create new project
                     await Project.create({
                         batchId: record.batchId || 'N/A',
-                        teamName: record.teamName || projectIdentifier,
+                        teamName: displayTeamName,
                         students: record.students,
                         rollNumbers: record.rollNumbers || [],
                         guideName: record.guideName,
                         projectTitle: record.projectTitle,
+                        domain: record.domain || 'N/A',
                         researchArea: record.researchArea || 'N/A',
+                        thrustArea: record.thrustArea || record.researchArea || 'N/A',
+                        outcome: record.outcome || 'None',
                         coe: record.coe,
                         source: 'excel_import'
                     });
@@ -350,6 +484,7 @@ exports.searchProjects = async (req, res) => {
                 $or: [
                     { guideName: searchRegex },
                     { projectTitle: searchRegex },
+                    { domain: searchRegex },
                     { researchArea: searchRegex },
                     { coe: searchRegex }
                 ]
@@ -360,6 +495,8 @@ exports.searchProjects = async (req, res) => {
             query = { projectTitle: searchRegex };
         } else if (type === 'research') {
             query = { researchArea: searchRegex };
+        } else if (type === 'domain') {
+            query = { domain: searchRegex };
         } else if (type === 'coe') {
             query = { coe: searchRegex };
         }
@@ -430,4 +567,3 @@ exports.deleteAllProjects = async (req, res) => {
         });
     }
 };
-

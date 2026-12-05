@@ -3,8 +3,6 @@ const mongoose = require('mongoose');
 const BatchSchema = new mongoose.Schema({
   batchId: {
     type: String,
-    unique: true,
-    sparse: true, // Allows null values while maintaining uniqueness for non-null values
     trim: true
   },
   leaderStudentId: {
@@ -33,7 +31,22 @@ const BatchSchema = new mongoose.Schema({
     enum: ['A', 'B', 'C', 'D', 'E'],
     required: [true, 'Section is required']
   },
+  projectType: {
+    type: String,
+    enum: ['', 'Mini Project 1', 'Mini Project 2', 'Major Project'],
+    default: ''
+  },
   
+  // Intake (joining) year of the students, e.g. 2023. Set by Import Projects.
+  // Separates teams of different intakes that reuse the same team code.
+  joiningYear: {
+    type: Number,
+    min: 2000,
+    max: 2100,
+    default: null,
+    index: true
+  },
+
   // Project Domain (from Excel import)
   domain: {
     type: String,
@@ -47,6 +60,20 @@ const BatchSchema = new mongoose.Schema({
     trim: true,
     index: true,
     default: ''
+  },
+
+  // Thrust Area (specific technical domain/thrust)
+  thrustArea: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+
+  // Project Outcome (e.g., Patented, Published, Copyrighted, Prototype, None)
+  outcome: {
+    type: String,
+    trim: true,
+    default: 'None'
   },
   
   // COE (Center of Excellence) - from Excel import
@@ -135,6 +162,14 @@ const BatchSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 // Index for search
-BatchSchema.index({ teamName: 'text', domain: 'text', 'coe.name': 'text', 'rc.name': 'text' });
+BatchSchema.index({ teamName: 'text', domain: 'text', thrustArea: 'text', 'coe.name': 'text', 'rc.name': 'text' });
+BatchSchema.index(
+  { batchId: 1, joiningYear: 1, year: 1, branch: 1, section: 1, projectType: 1 },
+  {
+    name: 'batch_identity_unique',
+    unique: true,
+    partialFilterExpression: { batchId: { $type: 'string' } }
+  }
+);
 
 module.exports = mongoose.model('Batch', BatchSchema);

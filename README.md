@@ -81,10 +81,12 @@ Create a `.env` file in the `backend/` directory based on `backend/.env.example`
 To enable automated email notifications (password resets, alerts, etc.), configure SMTP settings in your backend `.env`:
 - `SMTP_HOST`: SMTP server address (e.g., smtp.gmail.com)
 - `SMTP_PORT`: SMTP server port (e.g., 587)
+- `SMTP_SECURE`: Set to `true` for implicit TLS (typically port 465), otherwise `false`
 - `SMTP_USER`: SMTP username (email address)
 - `SMTP_PASS`: SMTP password or app password
+- `SMTP_FROM`: Optional sender address; defaults to `SMTP_USER`
 
-These variables are used by Nodemailer for sending emails from the backend (e.g., for notifications, password resets, and critical updates).
+These variables are used by Nodemailer for sending emails from the backend (e.g., for notifications, password resets, and critical updates). Password reset OTP delivery requires `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, and `SMTP_PASS`. Configure the values in `backend/.env`; never put SMTP credentials in frontend environment variables.
 
 ### Frontend Setup
 Create a `.env` file in the `frontend/` directory based on `frontend/.env.example`:

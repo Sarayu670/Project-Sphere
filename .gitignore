@@ -6,3 +6,5 @@ dist/
 *.xls
 .vs/
 .env
+
+backend/.env

@@ -10,6 +10,34 @@ const transporter = nodemailer.createTransport({
   },
 });
 
+const verifySmtpConnection = () => transporter.verify();
+
+const sendPasswordResetOtp = async (email, name, otp) => {
+  const missingConfiguration = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS']
+    .filter((key) => !process.env[key]);
+
+  if (missingConfiguration.length > 0) {
+    throw new Error(`Missing SMTP configuration: ${missingConfiguration.join(', ')}`);
+  }
+
+  const safeName = escapeHtml(name || 'there');
+  await transporter.sendMail({
+    from: process.env.SMTP_FROM || process.env.SMTP_USER,
+    to: email,
+    subject: 'Your Project Sphere password reset code',
+    text: `Hello ${name || 'there'},\n\nYour password reset code is ${otp}. It expires in 5 minutes. If you did not request this, you can ignore this email.`,
+    html: `
+      <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+        <h2>Password reset</h2>
+        <p>Hello ${safeName},</p>
+        <p>Your Project Sphere password reset code is:</p>
+        <p style="font-size: 28px; font-weight: bold; letter-spacing: 6px;">${otp}</p>
+        <p>This code expires in 5 minutes. If you did not request this, you can ignore this email.</p>
+      </div>
+    `
+  });
+};
+
 // Verify connection configuration
 transporter.verify((error, success) => {
   if (error) {
@@ -314,6 +342,8 @@ const escapeHtml = (text) => {
 };
 
 module.exports = {
+  sendPasswordResetOtp,
+  verifySmtpConnection,
   sendGuideSubmissionEmail,
   sendTimelineNotificationEmail,
   sendNewEventEmail,

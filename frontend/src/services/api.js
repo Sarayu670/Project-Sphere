@@ -8,7 +8,10 @@ export const registerStudent = (data) => axios.post(`${API_URL}/auth/register/st
 export const registerGuide = (data) => axios.post(`${API_URL}/auth/register/guide`, data);
 export const registerAdmin = (data) => axios.post(`${API_URL}/auth/register/admin`, data);
 export const getMe = () => axios.get(`${API_URL}/auth/me`);
-export const resetPassword = (data) => axios.post(`${API_URL}/auth/reset-password`, data);
+export const requestPasswordResetOtp = (data) => axios.post(`${API_URL}/auth/forgot-password/request`, data);
+export const resendPasswordResetOtp = (data) => axios.post(`${API_URL}/auth/forgot-password/resend`, data);
+export const verifyPasswordResetOtp = (data) => axios.post(`${API_URL}/auth/forgot-password/verify`, data);
+export const resetPassword = (data) => axios.post(`${API_URL}/auth/forgot-password/reset`, data);
 
 // COE
 export const getAllCOEs = () => axios.get(`${API_URL}/coe`);
